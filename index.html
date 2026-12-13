@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f5f7fb">
+<title>sy2 AirDrop QR Transfer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#202938;font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}main{max-width:820px;margin:28px auto;padding:0 16px 48px}.head h1{font-size:27px;margin:0}.head p,.desc,.small{color:#64748b}.head p{margin:4px 0 18px}.note{padding:12px 14px;background:#fff8e6;border:1px solid #f1d99a;border-radius:10px;color:#66501c;font-size:13px;margin-bottom:16px}.card{background:white;border:1px solid #e1e7ef;border-radius:13px;padding:19px;margin:14px 0;box-shadow:0 2px 8px #17255408}h2{font-size:18px;margin:0 0 5px}.desc{font-size:13px;margin:0 0 14px}button,.pick{display:inline-flex;align-items:center;justify-content:center;padding:10px 14px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:white;font-weight:650;cursor:pointer;font-size:14px}button.secondary{background:white;color:#334155;border-color:#cbd5e1}button:disabled{opacity:.45;cursor:not-allowed}input[type=file]{display:block;width:100%;margin:12px 0}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.row button{flex:1}.status{margin-top:12px;padding:10px 12px;background:#f1f5f9;border-radius:8px;color:#475569;font-size:13px;overflow-wrap:anywhere}.status.ok{background:#eaf8ef;color:#166534}.status.err{background:#fff0f0;color:#b42318}.qrwrap{display:flex;justify-content:center;align-items:center;padding:12px;margin:14px auto;background:#fff;min-height:250px}.qrwrap canvas,.qrwrap img{width:min(440px,100%)!important;height:auto!important;image-rendering:pixelated}.progress{height:9px;background:#e2e8f0;border-radius:9px;overflow:hidden;margin-top:12px}.bar{height:100%;width:0;background:#16a34a;transition:width .12s}.small{font-size:12px}.receive{border:1px solid #dbe3ed;border-radius:9px;padding:12px;margin-top:9px}.receive a{display:inline-block;margin-top:8px;color:#1d4ed8;font-weight:650}#reader{width:100%;max-width:420px;margin:12px auto}.foot{text-align:center;color:#64748b;font-size:12px;margin-top:22px}select{padding:9px;border:1px solid #cbd5e1;border-radius:8px;background:white;color:#334155}@media(max-width:560px){main{margin:18px auto}.card{padding:15px}.row{flex-direction:column}.row button{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<header class="head"><h1>sy2 AirDrop QR Transfer</h1><p>ファイルを複数のQRコードに分けて、画面とカメラで受け渡すツール</p></header>
+<div class="note"><b>この方式について</b><br>ファイルをQRコードの連続表示で渡すため、Wi-Fiルーター・Bluetooth・ファイル転送サーバーは使わない。大きなファイルほど時間がかかるので、まずは小さな画像やテキストで試してね。カメラを使うにはHTTPSが必要。QRライブラリの読み込み時だけインターネットが必要。</div>
+<section class="card">
+<h2>1. 送信側（QRを表示する端末）</h2><p class="desc">ファイルを選ぶと、QRコードを順番に表示するよ。受信側のカメラで画面を読み取ってね。</p>
+<input id="file" type="file">
+<label class="small" for="speed">QRコードの切り替え速度</label><br><select id="speed"><option value="700">ゆっくり（読み取りやすい）</option><option value="450" selected>標準</option><option value="300">速い（読み取り失敗に注意）</option></select>
+<div class="row"><button id="prepare">QRコードを作成</button><button id="play" class="secondary" disabled>再生</button><button id="pause" class="secondary" disabled>一時停止</button></div>
+<div id="senderQr" class="qrwrap"></div>
+<div id="sendStatus" class="status">ファイル未選択</div><div class="progress"><div id="sendBar" class="bar"></div></div><p id="sendProgress" class="small">待機中</p>
+</section>
+<section class="card">
+<h2>2. 受信側（QRを読み取る端末）</h2><p class="desc">カメラを起動して、送信側のQRコードを順番に読み取るよ。全データがそろうとファイルを復元する。</p>
+<div class="row"><button id="startScan">カメラで読み取り開始</button><button id="stopScan" class="secondary" disabled>カメラを停止</button><button id="resetReceive" class="secondary">受信データをリセット</button></div>
+<div id="reader"></div><div id="receiveStatus" class="status">読み取り待ち</div><div class="progress"><div id="receiveBar" class="bar"></div></div><p id="receiveProgress" class="small">0 / 0 個のデータ</p><div id="downloads"></div>
+</section>
+<p class="foot">sy2 AirDrop QR Transfer · QRコードは周囲の人にも見えるため、個人情報を含むファイルには注意してね。</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const CHUNK_SIZE=700, MAX_FILE_SIZE=2*1024*1024;
+let frames=[],frameIndex=0,timer=null,scanner=null,scanBusy=false,meta=null,parts=new Map(),lastSeen=new Map(),completedIds=new Set();
+function status(id,msg,kind=''){const el=$(id);el.textContent=msg;el.className='status'+(kind?' '+kind:'');}
+function b64url(bytes){let s='';for(let i=0;i<bytes.length;i+=0x6000)s+=String.fromCharCode(...bytes.subarray(i,i+0x6000));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/g,'');}
+function fromB64url(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const raw=atob(s),a=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)a[i]=raw.charCodeAt(i);return a;}
+function randomId(){const a=new Uint8Array(8);crypto.getRandomValues(a);return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');}
+function stopPlay(){if(timer)clearInterval(timer);timer=null;$('pause').disabled=true;$('play').disabled=frames.length===0;}
+function showFrame(){if(!frames.length)return;const box=$('senderQr');box.replaceChildren();new QRCode(box,{text:frames[frameIndex],width:440,height:440,correctLevel:QRCode.CorrectLevel.L});$('sendBar').style.width=((frameIndex+1)/frames.length*100)+'%';$('sendProgress').textContent=`QR ${frameIndex+1} / ${frames.length}（最初の案内QRを定期的に表示）`;}
+function startPlay(){if(!frames.length)return;stopPlay();showFrame();$('play').disabled=true;$('pause').disabled=false;timer=setInterval(()=>{frameIndex=(frameIndex+1)%frames.length;showFrame();},Number($('speed').value));status('sendStatus','QRコードを表示中。受信側のカメラを向けてね。','ok');}
+$('pause').onclick=()=>{stopPlay();status('sendStatus','一時停止中。再生を押すと続きから再開するよ');};$('play').onclick=startPlay;
+$('prepare').onclick=async()=>{try{stopPlay();const f=$('file').files[0];if(!f)throw Error('先にファイルを選んでね');if(f.size>MAX_FILE_SIZE)throw Error('最初の試験版では2MB以下のファイルにしてね');if(typeof QRCode==='undefined')throw Error('QRコード機能を読み込めない。インターネットに接続して再読み込みしてね');const bytes=new Uint8Array(await f.arrayBuffer());const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');const id=randomId(),total=Math.max(1,Math.ceil(bytes.length/CHUNK_SIZE));const info={id,name:f.name,size:f.size,mime:f.type||'application/octet-stream',total,hash};const metaFrame='SY2META|'+b64url(new TextEncoder().encode(JSON.stringify(info)));frames=[metaFrame,metaFrame,metaFrame,metaFrame];for(let i=0;i<total;i++){const piece=bytes.slice(i*CHUNK_SIZE,Math.min(bytes.length,(i+1)*CHUNK_SIZE));frames.push(`SY2DATA|${id}|${i}|${b64url(piece)}`);}frameIndex=0;showFrame();$('play').disabled=false;$('pause').disabled=true;status('sendStatus',`準備完了：${f.name} · ${formatSize(f.size)} · データQR ${total}個。再生を押してね。`,'ok');$('sendProgress').textContent=`全${frames.length}枚（案内QR 1枚＋データQR ${total}枚）。読み取り時間の目安は数分以上になる場合があるよ。`;}catch(e){status('sendStatus','作成エラー：'+e.message,'err');}};
+function formatSize(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(2)+' MB';}
+function updateReceive(){if(!meta)return;$('receiveBar').style.width=(parts.size/meta.total*100)+'%';$('receiveProgress').textContent=`${parts.size} / ${meta.total} 個のデータQRを読み取り済み`;
+}
+async function handleQr(text){if(text.startsWith('SY2META|')){let m;try{m=JSON.parse(new TextDecoder().decode(fromB64url(text.slice(8))));}catch{return;}if(!m||typeof m.id!=='string'||!Number.isInteger(m.total)||m.total<1||m.total>4000||!Number.isFinite(m.size)||m.size<0||m.size>MAX_FILE_SIZE||typeof m.hash!=='string')return;if(meta&&meta.id!==m.id){status('receiveStatus','別の転送データを検出。前のデータをリセットしてから読み取ってね','err');return;}if(!meta){meta=m;parts=new Map();status('receiveStatus',`受信中：${m.name} · ${formatSize(m.size)}。送信側のQR表示を続けてね。`,'ok');updateReceive();}return;}
+if(!text.startsWith('SY2DATA|'))return;const p=text.split('|');if(p.length!==4)return;const id=p[1],idx=Number(p[2]);if(!meta||id!==meta.id||!Number.isInteger(idx)||idx<0||idx>=meta.total||parts.has(idx))return;try{const data=fromB64url(p[3]);if(data.length>CHUNK_SIZE)return;parts.set(idx,data);updateReceive();if(parts.size===meta.total)await completeFile();}catch{}
+}
+async function completeFile(){if(!meta||completedIds.has(meta.id))return;const all=new Uint8Array(meta.size);let offset=0;for(let i=0;i<meta.total;i++){const p=parts.get(i);if(!p){status('receiveStatus','データが不足しているよ。送信側のQR表示を続けてね','err');return;}all.set(p,offset);offset+=p.length;}if(offset!==meta.size){status('receiveStatus','データの大きさが一致しない。最初から読み取り直してね','err');return;}const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',all)),b=>b.toString(16).padStart(2,'0')).join('');if(hash!==meta.hash){status('receiveStatus','データ確認に失敗。読み取り直してね','err');return;}completedIds.add(meta.id);const blob=new Blob([all],{type:meta.mime});const url=URL.createObjectURL(blob);const box=document.createElement('div');box.className='receive';const title=document.createElement('b');title.textContent='受信完了：'+meta.name;const detail=document.createElement('div');detail.className='small';detail.textContent=formatSize(blob.size)+' · SHA-256確認済み';const link=document.createElement('a');link.href=url;link.download=meta.name;link.textContent='ファイルを保存';box.append(title,detail,link);$('downloads').prepend(box);status('receiveStatus','ファイルを復元したよ！保存ボタンを押してね。','ok');}
+$('startScan').onclick=async()=>{try{if(typeof Html5Qrcode==='undefined')throw Error('読み取り機能を読み込めない。インターネットに接続して再読み込みしてね');if(!window.isSecureContext)throw Error('カメラにはHTTPSのページが必要');if(scanner){try{await scanner.stop();await scanner.clear();}catch{}}scanner=new Html5Qrcode('reader');$('startScan').disabled=true;$('stopScan').disabled=false;await scanner.start({facingMode:'environment'},{fps:8,qrbox:{width:280,height:280},aspectRatio:1.0},async decoded=>{if(scanBusy)return;scanBusy=true;try{await handleQr(decoded);}finally{setTimeout(()=>scanBusy=false,100);}});status('receiveStatus','カメラ起動中。QRコードを順番に映してね。','ok');}catch(e){$('startScan').disabled=false;$('stopScan').disabled=true;status('receiveStatus','カメラエラー：'+e.message,'err');}};
+$('resetReceive').onclick=()=>{meta=null;parts=new Map();completedIds.clear();$('receiveBar').style.width='0';$('receiveProgress').textContent='0 / 0 個のデータ';$('downloads').replaceChildren();status('receiveStatus','受信データをリセットしたよ');};
+$('stopScan').onclick=async()=>{if(scanner){try{if(scanner.isScanning)await scanner.stop();await scanner.clear();}catch{}scanner=null;}$('startScan').disabled=false;$('stopScan').disabled=true;status('receiveStatus',meta?`読み取り停止：${parts.size}/${meta.total}個を受信済み`:'読み取り停止');};
+</script>
+</body>
+</html>
