@@ -39,19 +39,58 @@ let frames=[],frameIndex=0,timer=null,scanner=null,scanBusy=false,meta=null,part
 function status(id,msg,kind=''){const el=$(id);el.textContent=msg;el.className='status'+(kind?' '+kind:'');}
 function b64url(bytes){let s='';for(let i=0;i<bytes.length;i+=0x6000)s+=String.fromCharCode(...bytes.subarray(i,i+0x6000));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/g,'');}
 function fromB64url(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';const raw=atob(s),a=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)a[i]=raw.charCodeAt(i);return a;}
+// sy2自作圧縮 SY2-RLE1：同じ値の連続と通常データを別形式で保存する
+// 3～130バイトの連続は2バイト、通常データは最大128バイト単位で保存
+function sy2Compress(input){
+ const out=[];
+ for(let i=0;i<input.length;){
+  let run=1;
+  while(i+run<input.length&&input[i+run]===input[i]&&run<130)run++;
+  if(run>=3){
+   out.push(0x80|(run-3),input[i]);i+=run;continue;
+  }
+  const start=i;i+=run;
+  while(i<input.length&&i-start<128){
+   let next=1;
+   while(i+next<input.length&&input[i+next]===input[i]&&next<130)next++;
+   if(next>=3)break;
+   i+=Math.min(next,128-(i-start));
+  }
+  const len=i-start;out.push(len-1);
+  for(let j=start;j<i;j++)out.push(input[j]);
+ }
+ return new Uint8Array(out);
+}
+function sy2Decompress(input,expectedSize){
+ const out=new Uint8Array(expectedSize);let i=0,o=0;
+ while(i<input.length){
+  const token=input[i++];
+  if(token&0x80){
+   const count=(token&0x7f)+3;
+   if(i>=input.length||o+count>out.length)throw Error('圧縮データが壊れているよ');
+   out.fill(input[i++],o,o+count);o+=count;
+  }else{
+   const count=token+1;
+   if(i+count>input.length||o+count>out.length)throw Error('圧縮データが壊れているよ');
+   out.set(input.subarray(i,i+count),o);i+=count;o+=count;
+  }
+ }
+ if(o!==expectedSize)throw Error('解凍後のサイズが一致しないよ');
+ return out;
+}
 function randomId(){const a=new Uint8Array(8);crypto.getRandomValues(a);return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');}
 function stopPlay(){if(timer)clearInterval(timer);timer=null;$('pause').disabled=true;$('play').disabled=frames.length===0;}
 function showFrame(){if(!frames.length)return;const box=$('senderQr');box.replaceChildren();new QRCode(box,{text:frames[frameIndex],width:900,height:900,correctLevel:QRCode.CorrectLevel.H});$('sendBar').style.width=((frameIndex+1)/frames.length*100)+'%';$('sendProgress').textContent=`QR ${frameIndex+1} / ${frames.length}（最初の案内QRを定期的に表示）`;}
 function startPlay(){if(!frames.length)return;stopPlay();showFrame();$('play').disabled=true;$('pause').disabled=false;timer=setInterval(()=>{frameIndex=(frameIndex+1)%frames.length;showFrame();},Number($('speed').value));status('sendStatus','QRコードを表示中。受信側のカメラを向けてね。','ok');}
 $('pause').onclick=()=>{stopPlay();status('sendStatus','一時停止中。再生を押すと続きから再開するよ');};$('play').onclick=startPlay;
-$('prepare').onclick=async()=>{try{stopPlay();const f=$('file').files[0];if(!f)throw Error('先にファイルを選んでね');if(f.size>MAX_FILE_SIZE)throw Error('最初の試験版では2MB以下のファイルにしてね');if(typeof QRCode==='undefined')throw Error('QRコード機能を読み込めない。インターネットに接続して再読み込みしてね');const bytes=new Uint8Array(await f.arrayBuffer());const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');const id=randomId(),total=Math.max(1,Math.ceil(bytes.length/CHUNK_SIZE));const info={id,name:f.name,size:f.size,mime:f.type||'application/octet-stream',total,hash};const metaFrame='SY2META|'+b64url(new TextEncoder().encode(JSON.stringify(info)));frames=[metaFrame,metaFrame,metaFrame,metaFrame];for(let i=0;i<total;i++){const piece=bytes.slice(i*CHUNK_SIZE,Math.min(bytes.length,(i+1)*CHUNK_SIZE));frames.push(`SY2DATA|${id}|${i}|${b64url(piece)}`);}frameIndex=0;showFrame();$('play').disabled=false;$('pause').disabled=true;status('sendStatus',`準備完了：${f.name} · ${formatSize(f.size)} · データQR ${total}個。再生を押してね。`,'ok');$('sendProgress').textContent=`全${frames.length}枚（案内QR 1枚＋データQR ${total}枚）。読み取り時間の目安は数分以上になる場合があるよ。`;}catch(e){status('sendStatus','作成エラー：'+e.message,'err');}};
+$('prepare').onclick=async()=>{try{stopPlay();const f=$('file').files[0];if(!f)throw Error('先にファイルを選んでね');if(f.size>MAX_FILE_SIZE)throw Error('最初の試験版では2MB以下のファイルにしてね');if(typeof QRCode==='undefined')throw Error('QRコード機能を読み込めない。インターネットに接続して再読み込みしてね');const bytes=new Uint8Array(await f.arrayBuffer());const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');const packed=sy2Compress(bytes);const useCompressed=packed.length<bytes.length;const payload=useCompressed?packed:bytes;const compression=useCompressed?'SY2-RLE1':'none';const id=randomId(),total=Math.max(1,Math.ceil(payload.length/CHUNK_SIZE));const info={id,name:f.name,size:bytes.length,packedSize:payload.length,compression,mime:f.type||'application/octet-stream',total,hash};const metaFrame='SY2META|'+b64url(new TextEncoder().encode(JSON.stringify(info)));frames=[metaFrame,metaFrame,metaFrame,metaFrame];for(let i=0;i<total;i++){const piece=payload.slice(i*CHUNK_SIZE,Math.min(payload.length,(i+1)*CHUNK_SIZE));frames.push(`SY2DATA|${id}|${i}|${b64url(piece)}`);}frameIndex=0;showFrame();$('play').disabled=false;$('pause').disabled=true;const saved=bytes.length-payload.length;status('sendStatus',`準備完了：${f.name} · ${formatSize(bytes.length)} · ${compression==='none'?'圧縮なし（元データの方が小さい）':`自作圧縮で${formatSize(saved)}削減`} · データQR ${total}個。再生を押してね。`,'ok');$('sendProgress').textContent=`全${frames.length}枚（案内QR 1枚＋データQR ${total}枚）。読み取り時間の目安は数分以上になる場合があるよ。`;}catch(e){status('sendStatus','作成エラー：'+e.message,'err');}};
 function formatSize(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(2)+' MB';}
 function updateReceive(){if(!meta)return;$('receiveBar').style.width=(parts.size/meta.total*100)+'%';$('receiveProgress').textContent=`${parts.size} / ${meta.total} 個のデータQRを読み取り済み`;
 }
-async function handleQr(text){if(text.startsWith('SY2META|')){let m;try{m=JSON.parse(new TextDecoder().decode(fromB64url(text.slice(8))));}catch{return;}if(!m||typeof m.id!=='string'||!Number.isInteger(m.total)||m.total<1||m.total>4000||!Number.isFinite(m.size)||m.size<0||m.size>MAX_FILE_SIZE||typeof m.hash!=='string')return;if(meta&&meta.id!==m.id){status('receiveStatus','別の転送データを検出。前のデータをリセットしてから読み取ってね','err');return;}if(!meta){meta=m;parts=new Map();status('receiveStatus',`受信中：${m.name} · ${formatSize(m.size)}。送信側のQR表示を続けてね。`,'ok');updateReceive();}return;}
+async function handleQr(text){if(text.startsWith('SY2META|')){let m;try{m=JSON.parse(new TextDecoder().decode(fromB64url(text.slice(8))));}catch{return;}if(!m||typeof m.id!=='string'||!Number.isInteger(m.total)||m.total<1||m.total>4000||!Number.isFinite(m.size)||m.size<0||m.size>MAX_FILE_SIZE||typeof m.hash!=='string')return;if(m.packedSize===undefined)m.packedSize=m.size;if(!Number.isInteger(m.packedSize)||m.packedSize<0||m.packedSize>MAX_FILE_SIZE||!['none','SY2-RLE1',undefined].includes(m.compression))return;if(meta&&meta.id!==m.id){status('receiveStatus','別の転送データを検出。前のデータをリセットしてから読み取ってね','err');return;}if(!meta){meta=m;parts=new Map();status('receiveStatus',`受信中：${m.name} · ${formatSize(m.size)}。送信側のQR表示を続けてね。`,'ok');updateReceive();}return;}
 if(!text.startsWith('SY2DATA|'))return;const p=text.split('|');if(p.length!==4)return;const id=p[1],idx=Number(p[2]);if(!meta||id!==meta.id||!Number.isInteger(idx)||idx<0||idx>=meta.total||parts.has(idx))return;try{const data=fromB64url(p[3]);if(data.length>CHUNK_SIZE)return;parts.set(idx,data);updateReceive();if(parts.size===meta.total)await completeFile();}catch{}
 }
-async function completeFile(){if(!meta||completedIds.has(meta.id))return;const all=new Uint8Array(meta.size);let offset=0;for(let i=0;i<meta.total;i++){const p=parts.get(i);if(!p){status('receiveStatus','データが不足しているよ。送信側のQR表示を続けてね','err');return;}all.set(p,offset);offset+=p.length;}if(offset!==meta.size){status('receiveStatus','データの大きさが一致しない。最初から読み取り直してね','err');return;}const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',all)),b=>b.toString(16).padStart(2,'0')).join('');if(hash!==meta.hash){status('receiveStatus','データ確認に失敗。読み取り直してね','err');return;}completedIds.add(meta.id);const blob=new Blob([all],{type:meta.mime});const url=URL.createObjectURL(blob);const box=document.createElement('div');box.className='receive';const title=document.createElement('b');title.textContent='受信完了：'+meta.name;const detail=document.createElement('div');detail.className='small';detail.textContent=formatSize(blob.size)+' · SHA-256確認済み';const link=document.createElement('a');link.href=url;link.download=meta.name;link.textContent='ファイルを保存';box.append(title,detail,link);$('downloads').prepend(box);status('receiveStatus','ファイルを復元したよ！保存ボタンを押してね。','ok');}
+async function completeFile(){if(!meta||completedIds.has(meta.id))return;const packed=new Uint8Array(meta.packedSize);let offset=0;for(let i=0;i<meta.total;i++){const p=parts.get(i);if(!p){status('receiveStatus','データが不足しているよ。送信側のQR表示を続けてね','err');return;}if(offset+p.length>packed.length){status('receiveStatus','受信データのサイズが不正だよ','err');return;}packed.set(p,offset);offset+=p.length;}if(offset!==meta.packedSize){status('receiveStatus','データの大きさが一致しない。最初から読み取り直してね','err');return;}let all;try{all=meta.compression==='SY2-RLE1'?sy2Decompress(packed,meta.size):packed;if(all.length!==meta.size)throw Error('元ファイルのサイズが一致しないよ');}catch(e){status('receiveStatus','解凍エラー：'+e.message,'err');return;}const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',all)),b=>b.toString(16).padStart(2,'0')).join('');if(hash!==meta.hash){status('receiveStatus','データ確認に失敗。読み取り直してね','err');return;}completedIds.add(meta.id);const blob=new Blob([all],{type:meta.mime});const url=URL.createObjectURL(blob);const box=document.createElement('div');box.className='receive';const title=document.createElement('b');title.textContent='受信完了：'+meta.name;const detail=document.createElement('div');detail.className='small';detail.textContent=formatSize(blob.size)+' · '+(meta.compression==='SY2-RLE1'?'自作圧縮を解凍 · ':'')+'SHA-256確認済み';const link=document.createElement('a');link.href=url;link.download=meta.name;link.textContent='ファイルを保存';box.append(title,detail,link);$('downloads').prepend(box);status('receiveStatus','ファイルを復元したよ！保存ボタンを押してね。','ok');}
 $('startScan').onclick=async()=>{try{if(typeof Html5Qrcode==='undefined')throw Error('読み取り機能を読み込めない。インターネットに接続して再読み込みしてね');if(!window.isSecureContext)throw Error('カメラにはHTTPSのページが必要');if(scanner){try{await scanner.stop();await scanner.clear();}catch{}}scanner=new Html5Qrcode('reader');$('startScan').disabled=true;$('stopScan').disabled=false;await scanner.start({facingMode:'environment'},{fps:10,qrbox:{width:380,height:380},aspectRatio:1.0},async decoded=>{if(scanBusy)return;scanBusy=true;try{await handleQr(decoded);}finally{setTimeout(()=>scanBusy=false,100);}});status('receiveStatus','カメラ起動中。QRコードを順番に映してね。','ok');}catch(e){$('startScan').disabled=false;$('stopScan').disabled=true;status('receiveStatus','カメラエラー：'+e.message,'err');}};
 $('resetReceive').onclick=()=>{meta=null;parts=new Map();completedIds.clear();$('receiveBar').style.width='0';$('receiveProgress').textContent='0 / 0 個のデータ';$('downloads').replaceChildren();status('receiveStatus','受信データをリセットしたよ');};
 $('stopScan').onclick=async()=>{if(scanner){try{if(scanner.isScanning)await scanner.stop();await scanner.clear();}catch{}scanner=null;}$('startScan').disabled=false;$('stopScan').disabled=true;status('receiveStatus',meta?`読み取り停止：${parts.size}/${meta.total}個を受信済み`:'読み取り停止');};
